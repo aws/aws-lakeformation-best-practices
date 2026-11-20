@@ -100,6 +100,11 @@ WITH lf_sessions AS (
             region = 'us-east-1'
         AND concat(year,'-',month,'-',day) BETWEEN '2026-11-11' AND '2026-11-11'
         AND eventsource = 's3.amazonaws.com'
+        -- REQUIRED, not optional. S3 bucket-level MANAGEMENT calls such as
+        -- GetBucketLocation share this eventsource; without this filter they
+        -- land in op_class = S3_UNCLASSIFIED on a named role, and E6 can never
+        -- reach zero because they have no per-request price to map them to.
+        AND eventcategory = 'Data'
 
     UNION ALL
 
@@ -147,6 +152,14 @@ WITH lf_sessions AS (
         , COALESCE(
               s.consumer_role_arn
             , CASE WHEN s.session_account IS NOT NULL THEN 'account:' || s.session_account END
+            -- A session matched but resolved to neither a role nor an account.
+            -- This MUST NOT fall through to session_issuer_arn: on an AWSLF-*
+            -- call that is the Lake Formation service role itself, which would
+            -- look like successful role-level attribution and silently bill the
+            -- service role -- the exact failure this query exists to fix. Flag
+            -- it instead, and keep it in lock-step with principal_grain below.
+            , CASE WHEN s.lf_session_name IS NOT NULL
+                   THEN 'UNRESOLVED:' || s.lf_session_name END
             , e.session_issuer_arn
             , CASE WHEN e.caller_type='IAMUser'    THEN e.caller_arn END
             , CASE WHEN e.caller_type='AWSService' THEN e.invoked_by END
@@ -213,18 +226,18 @@ ORDER BY ops DESC
 
 !!! warning "This is a sample query, not a validated invoice generator"
 
-    This query has been validated across several accounts, including both same-account and cross-account cases. It has **not** been validated against your data. Before anyone bills from its output, run it against your own CloudTrail data and confirm the numbers — the health checks on [Interpreting and Allocating Cost](interpreting-results.md) are the mechanism for that confirmation, and they must pass before you treat a run as trustworthy.
+    This query was exercised by its author against several accounts, covering both same-account and cross-account cases, before this guide was written. No artifact of that exercise ships with this repository, so treat it as provenance rather than as evidence you can check. It has certainly **not** been validated against your data. Before anyone bills from its output, run it against your own CloudTrail data and confirm the numbers — the health checks on [Interpreting and Allocating Cost](interpreting-results.md) are the mechanism for that confirmation, and they must pass before you treat a run as trustworthy.
 
     [What this supports and what it doesn't](#what-this-supports-and-what-it-doesnt) below sets out which paths are confirmed, which you need to verify yourself, and what is deliberately out of scope.
 
 ## Output reference
 
-15 columns, in output order. Columns 1–11 form the grain — the `GROUP BY` list above. Columns 12–14 are additive measures you can safely `SUM`. Column 15 is a sample value carried along for audit purposes, not something you aggregate.
+15 columns, in output order. Columns 1–11 form the grain — the `GROUP BY` list above. Columns 12–13 (`ops`, `error_ops`) are additive measures you can safely `SUM`. Column 14 (`distinct_sessions`) is **not** additive: it is a distinct count computed within each row's grain, so summing it across `bucket_name` or `op_class` rows double counts every session that touched more than one bucket or generated both S3 and KMS activity. Column 15 is a sample value carried along for audit purposes, not something you aggregate.
 
 | # | Column | Type | Meaning |
 |---|---|---|---|
 | 1 | `usage_date` | `date` | The UTC day the operations occurred. |
-| 2 | `principal` | `varchar` | Who to bill: a full role or user ARN, the `account:<id>` form when only the account is known, a service hostname, or the literal `UNATTRIBUTED`. |
+| 2 | `principal` | `varchar` | Who to bill: a full role or user ARN, the `account:<id>` form when only the account is known, a service hostname, the `UNRESOLVED:<session-name>` form when a Lake Formation session matched but yielded neither, or the literal `UNATTRIBUTED`. |
 | 3 | `principal_grain` | `varchar` | What `principal` actually resolved to — see [The `principal_grain` values](#the-principal_grain-values). |
 | 4 | `bucket_name` | `varchar` | The bucket the cost belongs to. |
 | 5 | `op_class` | `varchar` | The priced class this row belongs to — see [The `op_class` values](#the-op_class-values). One row per class. |
@@ -235,13 +248,16 @@ ORDER BY ops DESC
 | 10 | `requester_service` | `varchar` | The engine that drove the access, taken from `additionalEventData.requesterService` — `n/a` when the access wasn't Lake Formation–vended. Not populated for every engine; see the [`GetDataAccess` field reference](../auditing/lake-formation-cloudtrail.md) for the values and the cases where it is `UNKNOWN`. |
 | 11 | `is_mdv` | `boolean` | Whether this row is Multi-Dialect View traffic. Tagged, never dropped. |
 | 12 | `ops` | `bigint` | The billable count for this row, deduplicated by `eventid`. |
-| 13 | `error_ops` | `bigint` | Of those `ops`, how many carried an error code. Already included in `ops`; subtract it if your chargeback model excludes failed calls. |
-| 14 | `distinct_sessions` | `bigint` | Distinct vended sessions, counted by session name and falling back to the access key ID where there is no session name. A useful sanity check on Lake Formation–vended rows: it should track the number of queries or jobs actually run. `0` only where neither is present, such as service principals. |
+| 13 | `error_ops` | `bigint` | Of those `ops`, how many carried an error code. Already included in `ops`. This counts calls that **errored**, not calls that went **unbilled** — S3 bills most 4XX request errors at the same per-request rate as a success, and CloudTrail's `errorcode` can't distinguish a billed error from an unbilled one. Subtract it only if your own chargeback policy excludes failed calls, and don't expect the result to reconcile to AWS's billing treatment. |
+| 14 | `distinct_sessions` | `bigint` | Distinct vended sessions within this row's grain, counted by session name and falling back to the access key ID where there is no session name. A useful per-row sanity check on Lake Formation–vended rows: it should track the number of queries or jobs actually run. Not summable across rows — see the note above the table. `0` only where neither is present, such as service principals. |
 | 15 | `sample_vending_identity_arn` | `varchar` | For a re-attributed row, one example of the Lake Formation role the call was actually made by. An audit trail, not an aggregate. |
 
-!!! note "`usage_date` is a UTC day"
+!!! note "`usage_date` is a UTC day, and it is not the day you filtered on"
 
-    If you bill on local calendar days, expect an off-by-one at the day boundary — a call made late in the evening local time can land on the next UTC day.
+    Two distinct day-boundary effects, worth keeping apart:
+
+    - If you bill on local calendar days, expect an off-by-one — a call made late in the evening local time can land on the next UTC day.
+    - `usage_date` is derived from the event's own `eventtime`, but the `-- PRUNE` blocks filter on `year`/`month`/`day`, which in a standard CloudTrail table is the **delivery** partition, not the event time. CloudTrail delivery lags behind the event, so a call made just before midnight UTC can be written into the next day's partition folder. Pad your window on both ends if a single day's figure has to be exact, and treat the first and last hour of a window as approximate.
 
 ## The `op_class` values
 
@@ -265,7 +281,7 @@ ORDER BY ops DESC
 | `ACCOUNT` | No role available, but the consumer account was recovered from the session name. `principal` takes the `account:<id>` form. |
 | `USER` | An IAM user. |
 | `SERVICE` | An AWS service principal, taken from `invokedBy`. |
-| `UNRESOLVED` | A Lake Formation session was found, but neither a role nor an account could be parsed out of it. |
+| `UNRESOLVED` | A Lake Formation session was found, but neither a role nor an account could be parsed out of it. `principal` takes the `UNRESOLVED:<session-name>` form — deliberately not a real ARN, so it can never be mistaken for attribution that worked. `E1b` is the gate for this state. |
 | `UNKNOWN` | Nothing resolved. `principal` is the literal `UNATTRIBUTED`. |
 
 `ACCOUNT` is a deliberate degradation, not a failure. You don't get a role to bill, but account-level chargeback is still actionable — you can invoice the account and let it sort out the role internally. Only `UNKNOWN` represents cost you cannot assign to anyone.
@@ -289,7 +305,7 @@ What each row demonstrates:
 1. **Rows 1–2** — a same-account Lake Formation consumer. CloudTrail recorded both the S3 reads and the KMS calls under `AWSServiceRoleForLakeFormationDataAccess`; the session-name join moved them to `DataEngineer`. Note that S3 and KMS appear as separate `op_class` rows for the same principal, not as separate columns.
 2. **Row 3** — a cross-account consumer in `444455556666` reading a bucket owned by `111122223333`, resolved all the way to the actual role because that account opted in via `TrustedResourceOwners`.
 3. **Row 4** — the same consumer account before opting in. No role is available, so the row degrades to `account:444455556666` at `ACCOUNT` grain rather than being dropped. Both rows carry the same `caller_account`, which is what you reconcile on across an opt-in rollout.
-4. **Row 5** — a service principal, where every one of its 32 operations failed (`ops` equals `error_ops`, both 32). `ops` includes failures; subtract `error_ops` if your chargeback model excludes them.
+4. **Row 5** — a service principal, where every one of its 32 operations failed (`ops` equals `error_ops`, both 32). `ops` includes failures, and so does your S3 bill for most of them — see the `error_ops` row in the [Output reference](#output-reference) before you subtract it.
 5. **Row 6** — KMS activity on a bucket with no S3 data events at all: correct attribution, but not reconcilable against S3 counts for that bucket.
 6. **Row 7** — an unauthenticated request. `caller_account` is the literal string `anonymous`, which is exactly why `is_cross_account` requires both sides to look like real account IDs before comparing them.
 
@@ -313,7 +329,7 @@ That wide shape is tempting, but it's a lossy projection, and that's exactly why
 
 ## What this supports and what it doesn't
 
-**Supported and validated** — confirmed against real CloudTrail data:
+**Exercised against real CloudTrail data** — these paths were confirmed by this guide's author, in their own accounts, with no artifact of that confirmation shipped here. Your own run of the health checks is the evidence you can actually act on:
 
 - Same-account Lake Formation attribution, with the session-name join resolving the vending role back to the real consumer.
 - Cross-account attribution, in both grains: `ACCOUNT` by default, and `ROLE` after the consumer opts in via `TrustedResourceOwners`.
@@ -323,10 +339,12 @@ That wide shape is tempting, but it's a lossy projection, and that's exactly why
 
 **Verify before relying on it** — these paths exist in the query but have not been exercised against real traffic. Confirm each one against your own data before you bill from it:
 
+- **The KMS half of the query.** Only the S3 half appears in the list above. That `Decrypt` calls made under a vended session carry the session name in `userIdentity.arn`, and therefore resolve through the same join, is reasoned from how the credential is used — not something this guide has confirmed against a KMS event from a Lake Formation session. Check one such event before you bill KMS cost per principal.
 - **Multi-day reporting windows, and the lookback boundary.** The one-day lookback for `lf_sessions` is reasoned from how Lake Formation vends credentials, not confirmed against a multi-day run. Check that sessions spanning your window boundary resolve correctly.
 - **Operation classes beyond the common read paths.** The delete, multipart, and `SelectObjectContent` branches of the `op_class` `CASE` expression are written against the documented API shapes but have not seen live traffic. Confirm they land in the class you expect.
-- **Multi-Dialect View traffic.** The `is_mdv` flag tags it rather than dropping it, so it stays visible and you can filter it downstream with `WHERE NOT is_mdv`. But the detection heuristic itself is untested, and MDV cost allocation needs different handling than this query provides — treat `is_mdv` as a starting point, not a verified classification.
-- **Engines other than Athena.** The query's identity resolution doesn't depend on which engine made the call, but it has only been exercised with `requesterService = ATHENA`. Other engines use different session-name prefixes — `AWSLF-00-GL` for Glue, `AWSLF-00-RE` for Redshift Spectrum, `AWSLF-00-NA` for EMR Serverless — confirm your session names parse as expected before trusting their rows.
+- **Multi-Dialect View traffic.** The `is_mdv` flag tags it rather than dropping it, so it stays visible and you can filter it downstream with `WHERE NOT is_mdv`. Set your expectations low: the heuristic is a string match for the word `dialect` in the event body, and no documented `GetDataAccess` shape contains that word — a view read authorizes against the definer's grant on the base table and produces an ordinary FGAC-shaped event with no view-specific vocabulary in it. Assume `is_mdv` is `false` on traffic that really is MDV until you have confirmed otherwise in your own data, and do not read a `false` as evidence that no view traffic is present.
+- **Protected and Multi-Dialect View reads may bill to the view's definer, not its reader.** A protected view runs with the permissions of the role that created it (see [Masking with views](../advanced-access-control-patterns/data-masking/masking-view.md)), so `lakeFormationPrincipal` on the authorizing event can name the **definer** rather than the principal that ran the query. Where that happens, this query bills the definer, and `is_mdv` will not flag it. If protected views are a material share of your reads, confirm which principal the event names before you bill from the output.
+- **Engines other than Athena.** The query's identity resolution doesn't depend on which engine made the call, but it has only been exercised with `requesterService = ATHENA`. The engine codes in the session name are the part to check: this guide's own [`GetDataAccess` field reference](../auditing/lake-formation-cloudtrail.md) shows `AWSLF-00-NA` on an **AWS Glue ETL** event as well as on EMR Serverless and EMR on EC2, which does not match the `GL`-for-Glue mapping given in [Cost Allocation for Lake Formation](overview.md#how-the-attribution-works). The two have not been reconciled. Parse the codes you actually see rather than the ones either page predicts, and don't build per-engine reporting on the mapping until you've confirmed it against your own traffic.
 
 **Deliberately out of scope** — two scoping decisions worth making consciously rather than discovering later:
 

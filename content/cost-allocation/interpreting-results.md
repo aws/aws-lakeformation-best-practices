@@ -11,11 +11,11 @@ There are **seven** checks: `E1`, `E1b`, `E4`, and `E6` are **gates** — each m
 | | Check | Non-zero result means |
 |---|---|---|
 | **Gate — must be zero** | **E1** | `AWSLF-*` sessions appear in the S3 events with no matching `GetDataAccess`. That cost is being billed to the Lake Formation service role instead of the real consumer. Usually the lookback window is too narrow, or the two tables cover different date ranges. |
-| **Gate — must be zero** | **E1b** | `GetDataAccess` rows resolve to neither a role nor an account. `E1` does not catch these — the session name matches, so the join in the allocation query succeeds, but there is nothing to attribute the cost to. Check whether your session names still match `AWSLF-<version>-<engine>-<account>-<suffix>`. |
+| **Gate — must be zero** | **E1b** | A `GetDataAccess` **session** resolves to neither a role nor an account. `E1` does not catch these — the session name matches, so the join in the allocation query succeeds, but there is nothing to attribute the cost to, and those rows come out at `UNRESOLVED` grain. Check whether your session names still match `AWSLF-<version>-<engine>-<account>-<suffix>`. Judged per session, not per event, for the reasons in the query comment. |
 | **Gate — must be zero** | **E4** | One session name maps to two different principals, so some of that cost is attributed to the wrong one. Most likely on an organization trail that aggregates many member accounts into one session-name space. |
 | **Gate — must be zero** | **E6** | An S3 API the allocation query doesn't map to a priced class. Those operations land in `op_class = S3_UNCLASSIFIED` and are missing from your invoice. Fix it by adding the event name to the right branch of the `op_class` `CASE` expression in the allocation query. |
 | **Informational** | **E2** | Reports the account-wide ratio of KMS `Decrypt` calls to `GetObject` calls, which tells you whether S3 Bucket Keys are in effect for the workload you're measuring. There's no pass/fail value here — just read the ratio. |
-| **Informational** | **E3** | Reports how much volume falls into the `UNATTRIBUTED` bucket. A large `UNATTRIBUTED` share means the chargeback is materially incomplete, even though nothing failed. |
+| **Informational** | **E3** | Reports how much volume falls into the `UNATTRIBUTED` bucket. A large `UNATTRIBUTED` share means the chargeback is materially incomplete, even though nothing failed. Its identity fallback deliberately mirrors the allocation query's own, so the two agree on what `UNATTRIBUTED` means; a disagreement between them is itself a finding, not noise. |
 | **Informational** | **E5** | Reports the raw CloudTrail duplicate-delivery rate. The allocation query already deduplicates by `eventid`, so this is a sanity figure, not something that needs to be zero. |
 
 The date window, lookback date, region, and table names in these checks must match the ones in the allocation query exactly, or the checks validate a different slice of data than the one you're billing.
@@ -32,6 +32,7 @@ The date window, lookback date, region, and table names in these checks must mat
     WHERE region='us-east-1'
       AND concat(year,'-',month,'-',day) BETWEEN '2026-11-11' AND '2026-11-11'
       AND eventsource='s3.amazonaws.com'
+      AND eventcategory='Data'
       AND element_at(split(useridentity.arn,'/'),3) LIKE 'AWSLF-%'
       AND element_at(split(useridentity.arn,'/'),3) NOT IN (
           SELECT json_extract_scalar(additionaleventdata,'$.lakeFormationRoleSessionName')
@@ -44,22 +45,35 @@ The date window, lookback date, region, and table names in these checks must mat
     GROUP BY 1,2 ORDER BY ops DESC
     ;
 
-    -- E1b. GetDataAccess rows resolving to NEITHER a role NOR an account.
+    -- E1b. GetDataAccess SESSIONS resolving to NEITHER a role NOR an account.
     --      E1 does NOT catch these -- the session matches but there is nothing to
-    --      attribute to, so cost lands on the LF service role silently.
-    SELECT json_extract_scalar(additionaleventdata,'$.callType')                     AS call_type
-         , json_extract_scalar(additionaleventdata,'$.requesterService')             AS requester_service
-         , json_extract_scalar(additionaleventdata,'$.lakeFormationRoleSessionName') AS lf_session_name
+    --      attribute to, so the cost cannot be moved off the LF service role.
+    --      Grouped and filtered to mirror the allocation query's lf_sessions CTE
+    --      EXACTLY. Both details matter:
+    --        * GROUP BY session name with arbitrary(), because lf_sessions
+    --          resolves per session, not per event. Judging raw events instead
+    --          flags a session that has one event carrying lakeFormationPrincipal
+    --          and one without -- which lf_sessions resolves perfectly well.
+    --        * lakeFormationRoleSessionName IS NOT NULL, because an event with no
+    --          session name (access by data location, for instance) is never
+    --          eligible for the join and can never mis-bill anything.
+    --      Without both, this gate reports failures that are not failures and
+    --      can never be driven to zero on legitimate traffic.
+    SELECT json_extract_scalar(additionaleventdata,'$.lakeFormationRoleSessionName') AS lf_session_name
+         , arbitrary(json_extract_scalar(additionaleventdata,'$.callType'))          AS call_type
+         , arbitrary(json_extract_scalar(additionaleventdata,'$.requesterService'))  AS requester_service
          , count(*) AS gda_rows
     FROM cloudtrail.cloudtrail_mgmt_events
     WHERE region='us-east-1'
       AND concat(year,'-',month,'-',day) BETWEEN '2026-11-10' AND '2026-11-11'
       AND eventsource='lakeformation.amazonaws.com' AND eventname='GetDataAccess'
       AND errorcode IS NULL
-      AND json_extract_scalar(additionaleventdata,'$.lakeFormationPrincipal') IS NULL
-      AND regexp_extract(json_extract_scalar(additionaleventdata,'$.lakeFormationRoleSessionName'),
-                         '^AWSLF-[0-9]+-[A-Z]+-([0-9]{12})-', 1) IS NULL
-    GROUP BY 1,2,3 ORDER BY gda_rows DESC
+      AND json_extract_scalar(additionaleventdata,'$.lakeFormationRoleSessionName') IS NOT NULL
+    GROUP BY 1
+    HAVING arbitrary(json_extract_scalar(additionaleventdata,'$.lakeFormationPrincipal')) IS NULL
+       AND arbitrary(regexp_extract(json_extract_scalar(additionaleventdata,'$.lakeFormationRoleSessionName'),
+                                    '^AWSLF-[0-9]+-[A-Z]+-([0-9]{12})-', 1)) IS NULL
+    ORDER BY gda_rows DESC
     ;
 
     -- E4. Session-name collisions. One session name must map to one principal.
@@ -79,7 +93,8 @@ The date window, lookback date, region, and table names in these checks must mat
     SELECT
           (SELECT count(DISTINCT eventid) FROM cloudtrail.cloudtrail_s3_data_events
            WHERE region='us-east-1' AND concat(year,'-',month,'-',day)='2026-11-11'
-             AND eventsource='s3.amazonaws.com' AND eventname='GetObject')            AS get_ops
+             AND eventsource='s3.amazonaws.com' AND eventcategory='Data'
+             AND eventname='GetObject')                                               AS get_ops
         , (SELECT count(DISTINCT eventid) FROM cloudtrail.cloudtrail_mgmt_events
            WHERE region='us-east-1' AND concat(year,'-',month,'-',day)='2026-11-11'
              AND eventsource='kms.amazonaws.com' AND eventname='Decrypt'
@@ -87,13 +102,27 @@ The date window, lookback date, region, and table names in these checks must mat
     ;
 
     -- E3. Unattributed share. A large UNATTRIBUTED bucket means the chargeback is
-    --     incomplete. Compare against the allocation query's principal column.
-    SELECT COALESCE(useridentity.sessioncontext.sessionissuer.arn, useridentity.arn, 'UNATTRIBUTED') AS principal
+    --     incomplete. The COALESCE chain below must stay IDENTICAL to the
+    --     allocation query's own, minus the Lake Formation session resolution it
+    --     has no access to here -- otherwise this check reports volume as
+    --     UNATTRIBUTED that the allocation query resolves perfectly well (AWS
+    --     service calls via invokedBy being the common case), and the two
+    --     disagree for no real reason. Computed against raw CloudTrail ON
+    --     PURPOSE, not against the materialized allocation output: reading it
+    --     from the output would make this check agree by construction and stop
+    --     it catching a bug in that COALESCE chain, or a stale materialization.
+    SELECT COALESCE(
+               useridentity.sessioncontext.sessionissuer.arn
+             , CASE WHEN useridentity.type='IAMUser'    THEN useridentity.arn END
+             , CASE WHEN useridentity.type='AWSService' THEN useridentity.invokedby END
+             , useridentity.arn
+             , 'UNATTRIBUTED') AS principal
          , count(DISTINCT eventid) AS ops
     FROM cloudtrail.cloudtrail_s3_data_events
     WHERE region='us-east-1'
       AND concat(year,'-',month,'-',day) BETWEEN '2026-11-11' AND '2026-11-11'
       AND eventsource='s3.amazonaws.com'
+      AND eventcategory='Data'
     GROUP BY 1 ORDER BY ops DESC
     ;
 
@@ -101,7 +130,8 @@ The date window, lookback date, region, and table names in these checks must mat
     SELECT 's3_data_events' AS tbl, count(*) AS total_rows, count(DISTINCT eventid) AS distinct_eventids
          , count(*) - count(DISTINCT eventid) AS duplicate_rows
     FROM cloudtrail.cloudtrail_s3_data_events
-    WHERE region='us-east-1' AND concat(year,'-',month,'-',day)='2026-11-11' AND eventsource='s3.amazonaws.com'
+    WHERE region='us-east-1' AND concat(year,'-',month,'-',day)='2026-11-11'
+      AND eventsource='s3.amazonaws.com' AND eventcategory='Data'
     UNION ALL
     SELECT 'kms_decrypt', count(*), count(DISTINCT eventid), count(*) - count(DISTINCT eventid)
     FROM cloudtrail.cloudtrail_mgmt_events
@@ -119,6 +149,10 @@ The date window, lookback date, region, and table names in these checks must mat
     WHERE region='us-east-1'
       AND concat(year,'-',month,'-',day) BETWEEN '2026-11-11' AND '2026-11-11'
       AND eventsource='s3.amazonaws.com'
+      -- Same requirement as the allocation query's S3 branch: without this,
+      -- bucket-level MANAGEMENT calls show up here as "unmapped APIs" and this
+      -- gate can never reach zero, because they have no priced class to map to.
+      AND eventcategory='Data'
       AND eventname NOT IN (
             'PutObject','CopyObject','PostObject',
             'CreateMultipartUpload','UploadPart','UploadPartCopy','CompleteMultipartUpload',
@@ -162,12 +196,18 @@ Lake Formation's `GetDataAccess` event carries a different set of fields dependi
 | Field | Same-account | Cross-account (default) |
 |---|---|---|
 | `userIdentity.type` | `AssumedRole` | `AWSService` |
-| `userIdentity.arn` | consumer role | **NULL** |
+| `userIdentity.arn` | the consumer's own assumed-role session | **NULL** |
 | `userIdentity.accountid` | consumer account | **NULL** |
-| `sessionContext.sessionIssuer` | LF service role | **NULL** |
-| `invokedBy` | NULL | `glue.amazonaws.com` |
+| `sessionContext.sessionIssuer.arn` | the consumer's **own IAM role** — not a Lake Formation role | **NULL** |
+| `invokedBy` | the calling engine's service principal (`athena.amazonaws.com`, `glue.amazonaws.com`, `ops.emr-serverless.amazonaws.com`, …) | `glue.amazonaws.com` |
 | `lakeFormationPrincipal` | role ARN | **ABSENT** |
 | `callType` | absent | `EXTERNAL` |
+
+!!! note "`GetDataAccess` is logged as the consumer, not as Lake Formation"
+
+    The same-account column trips people up, because it's the opposite of what the S3 event looks like. `GetDataAccess` is the consumer *asking* Lake Formation for credentials, so it is logged under the consumer's own role, with `invokedBy` naming the engine that asked on its behalf. `AWSServiceRoleForLakeFormationDataAccess` shows up only later, on the S3 and KMS events made *with* the credentials it vended. Two different events, two different identities — conflating them is what makes the session-name join look unnecessary.
+
+    The worked examples for every engine are in [Lake Formation CloudTrail Events](../auditing/lake-formation-cloudtrail.md); treat those over this summary table if the two ever disagree.
 
 Every field that would normally identify the consumer role is absent on the cross-account path. The allocation query's identity fallback handles this by parsing the consumer **account** out of the session name and falling back to the `account:<id>` form, with `attribution_path = LAKE_FORMATION_VENDED_EXTERNAL` and `principal_grain = ACCOUNT` (see [the `principal_grain` values](allocation-query.md#the-principal_grain-values) and [the `attribution_path` column](allocation-query.md#output-reference) on the allocation query page). The point to take away isn't the mechanics of the fallback — it's that the grain change is **explicit in the output rather than silent**. That's the entire reason `principal_grain` exists as a column: so a cross-account row that degraded to account-level billing looks visibly different from one that resolved to a role, instead of both looking like an ordinary ARN.
 
@@ -220,9 +260,17 @@ The two scoping decisions behind the KMS half of the query — only `Decrypt` is
 
 Exact attribution of KMS calls is not the same thing as proportional attribution of KMS *cost* to read volume, and the gap between those two is worth understanding before you bill from it.
 
-With Bucket Keys on, one principal's `Decrypt` warms a cache that later readers use for free — those later reads never call KMS at all. So the per-principal `KMS_DECRYPT` count the allocation query reports is exact as an answer to *"who called KMS, and how many times"* — but it is **not** proportional to *how much each principal actually read*. Whoever reads first subsidizes whoever reads next.
+With Bucket Keys on, a `Decrypt` warms a cache that later reads use for free — those later reads never call KMS at all. So the per-principal `KMS_DECRYPT` count the allocation query reports is exact as an answer to *"who called KMS, and how many times"* — but it is **not** proportional to *how much each principal actually read*. Within one principal's own reads, the first pays and the rest ride along.
 
-This isn't a defect in the query; it's a deliberate choice about what the query reports. The query measures the calls that actually happened and nothing else — it doesn't try to guess what a "fair" allocation would have looked like if the cache didn't exist. Whether exact-but-skewed attribution is the right basis for your chargeback, or whether you need KMS cost to track read volume instead, is a policy decision you should make consciously rather than one the query should make for you.
+!!! warning "Whether that subsidy crosses principals is unverified — and the S3 docs suggest it may not"
+
+    It's tempting to state this as "whoever reads first subsidizes whoever reads next," across teams. Don't, until you've checked it. The [S3 Bucket Keys documentation](https://docs.aws.amazon.com/AmazonS3/latest/userguide/bucket-key.html) says the bucket-level key is fetched **at least once per requester**, and that S3 treats callers as *different* requesters when they use "different roles or accounts, or the same role with different scoping policies."
+
+    Lake Formation vends a differently scoped credential per consumer, even though the underlying role is the shared service role. If S3 counts those as distinct requesters — which that wording suggests, but which this guide has not confirmed — then each consumer pays for its own first `Decrypt`, and the cross-principal subsidy mostly doesn't exist. The caveat would shrink to "within a single principal's own reads," where it isn't a fairness problem at all, because the same principal both pays and benefits.
+
+    Settle it in your own account before building policy on it: have two principals read the same SSE-KMS bucket with Bucket Keys on, and check whether the second one's reads generate their own `Decrypt` after the first has already warmed the cache.
+
+Either way, this isn't a defect in the query; it's a deliberate choice about what the query reports. The query measures the calls that actually happened and nothing else — it doesn't try to guess what a "fair" allocation would have looked like if the cache didn't exist. Whether exact-but-skewed attribution is the right basis for your chargeback, or whether you need KMS cost to track read volume instead, is a policy decision you should make consciously rather than one the query should make for you.
 
 If your chargeback policy requires KMS cost to follow read volume rather than measured calls, you can build that as a second allocation step on top of this query's output: take the per-bucket `KMS_DECRYPT` total and redistribute it across the principals that read that bucket, in proportion to each principal's share of `S3_TIER2_GET_SELECT_OTHER` on that same bucket. Two things matter if you do this:
 
@@ -255,7 +303,7 @@ You need your CUR queryable in Athena — either a legacy CUR Athena table (buil
 - `line_item_usage_account_id`
 - `line_item_product_code`
 - `line_item_usage_type`
-- `line_item_operation`
+- `line_item_line_item_type`
 - `line_item_resource_id`
 - `line_item_usage_amount`
 - `line_item_unblended_cost`
@@ -268,6 +316,26 @@ That's not a coincidence worth working around — it's by design. CUR 2.0's main
     `line_item_resource_id` only populates if you've opted in — **Include resource IDs** when creating a legacy CUR, or the `INCLUDE_RESOURCES` table configuration for a CUR 2.0 Data Export. Either way, AWS's own documentation warns that turning it on "might increase the size of your Cost and Usage Report files significantly," because it breaks usage out to one line item per resource instead of one combined line item per usage type.
 
     Without it, `line_item_resource_id` is empty on every row, and your CUR has no bucket-level breakdown at all — the best you can price against is account x usage type x day. That's a real ceiling: the allocation query's `bucket_name` dimension exists in `allocation`, but it has nothing to join against in CUR, so you cannot price an individual bucket. Each method below gives you the variant for both cases.
+
+!!! danger "Confirm `line_item_resource_id` populates for S3 *request* line items before using any bucket-grain query below"
+
+    This is the single thing to check first, because every "with resource IDs enabled" query on this page depends on it and none of them will tell you if it's wrong.
+
+    AWS's [CUR data dictionary](https://docs.aws.amazon.com/cur/latest/userguide/Lineitem-columns.html) says of `lineItem/ResourceId` that it "is blank for usage types that aren't associated with an instantiated host, **such as data transfers and API requests**." S3 `Requests-Tier1` and `Requests-Tier2` are API-request usage types. If that exclusion applies to them, `line_item_resource_id` is blank on exactly the line items these queries join on, the join matches nothing, and you get an **empty result rather than an error** — the worst possible failure shape for a billing query.
+
+    Check before you build on it:
+
+    ```sql
+    SELECT line_item_usage_type, line_item_resource_id, COUNT(*) AS rows
+    FROM cur.cost_and_usage_report
+    WHERE line_item_product_code = 'AmazonS3'
+      AND regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier[12]$')
+      AND bill_billing_period_start_date = DATE '2026-11-01'
+    GROUP BY 1, 2 ORDER BY rows DESC LIMIT 20
+    ;
+    ```
+
+    If `line_item_resource_id` comes back blank, ignore the bucket-grain variants entirely and use the account-grain ("without resource IDs") variant of whichever method you pick, regardless of whether resource IDs are switched on.
 
 ### The `op_class` to CUR mapping
 
@@ -290,11 +358,17 @@ Both `line_item_usage_type` values above carry a Region prefix you have to match
 
 ### Method 1 — rate-based
 
-Derive the unit cost from your own CUR instead of hardcoding a rate card, so private pricing, enterprise discounts, and credits that already affect `line_item_unblended_cost` are reflected automatically:
+Derive the unit cost from your own CUR instead of hardcoding a rate card, so your negotiated per-unit rate is reflected automatically:
 
 ```sql
 SUM(line_item_unblended_cost) / NULLIF(SUM(line_item_usage_amount), 0) AS unit_cost
 ```
+
+!!! warning "Credits and discounts are *not* folded into `line_item_unblended_cost`"
+
+    Private per-unit pricing is baked into `line_item_unblended_rate`, so deriving the rate from your own CUR does pick that up. Credits and discounts are a different matter: per the [CUR data dictionary](https://docs.aws.amazon.com/cur/latest/userguide/Lineitem-columns.html), they arrive as their own line items, with `line_item_line_item_type` set to `Credit`, `Discount`, or `BundledDiscount` — separate from the `Usage` rows these queries read. A unit cost derived from `Usage` rows alone is therefore a **pre-credit, pre-discount** figure.
+
+    If your chargeback has to reflect the after-discount number, use `line_item_net_unblended_cost` instead, and note that AWS only includes that column "when your account has a discount" — so a query that hardcodes it will break in a month where none applied.
 
 Then multiply each `allocation` row's `ops` by that rate. The CUR line item that carries the cost is billed to whichever account owns the resource — the bucket owner for S3 requests, the key owner for KMS — so join on `allocation.resource_account`, not `allocation.caller_account`. That distinction is the whole point of the exercise: `caller_account` is who *caused* the cost, `resource_account` is who *received the bill*, and chargeback exists precisely because those differ.
 
@@ -450,7 +524,7 @@ JOIN cur_ops c
 ;
 ```
 
-**Without resource IDs**, drop bucket from the partition and the join, same as in Method 1:
+**Without resource IDs**, drop bucket from the partition and the join, same as in Method 1. Note what that does to the previous caveat: at account grain there is no per-bucket boundary left, so cost from buckets whose data events aren't logged is no longer isolated as an unreconciled row — it gets silently spread across whichever principals *are* visible for that account, date, and `op_class`, inflating every one of their bills. The account-grain variant cannot distinguish that from real usage, which is the strongest argument for getting bucket grain working if you can:
 
 ```sql
 WITH shares AS (
@@ -493,13 +567,46 @@ JOIN cur_ops_acct c
 ;
 ```
 
-This method's whole selling point is that it reconciles to the invoice exactly, by construction — the shares for a given `usage_date x op_class x bucket_name` always sum to 1. Don't take that on faith; check it. Running against the resource-IDs-enabled variant above, this should return **zero rows**:
+This method's selling point is that for every bucket it can see, it reconciles to the invoice by construction — the shares for a given `usage_date x op_class x bucket_name` always sum to 1.
+
+!!! warning "\"Reconciles by construction\" only covers buckets that reached `allocation`"
+
+    The construction argument is about arithmetic within a bucket, and it holds. It says nothing about buckets that never made it into `allocation` in the first place — a bucket whose S3 data events aren't in your trail is billed on the CUR total but has no rows to distribute across, so its cost is reconciled nowhere. Method 1's caveat list names this; it applies identically here, and Method 2's relative shares make it easier to miss, because every bucket that *is* visible still sums to a tidy 100%.
+
+    The check below is what surfaces it: such a bucket appears with `reallocated_cost = 0` and `diff` equal to its full billed cost. Those rows are the point of running it — not noise to filter out.
+
+Don't take the reconciliation on faith; check it. Running against the resource-IDs-enabled variant above, this should return **zero rows**:
 
 ```sql
--- Prepend the `shares` and `cur_ops` CTEs exactly as written in the
--- resource-IDs-enabled Method 2 query above, then continue with:
-WITH shares   AS ( /* as above */ )
-   , cur_ops  AS ( /* as above */ )
+WITH shares AS (
+    SELECT
+          usage_date, resource_account, bucket_name, op_class, principal, ops
+        , ops * 1.0 / SUM(ops) OVER (
+              PARTITION BY usage_date, resource_account, bucket_name, op_class
+          ) AS share
+    FROM allocation
+    WHERE op_class IN ('S3_TIER1_PUT_COPY_POST_LIST','S3_TIER2_GET_SELECT_OTHER')
+)
+, cur_ops AS (
+    SELECT
+          date(line_item_usage_start_date)                      AS usage_date
+        , line_item_usage_account_id                            AS usage_account
+        , regexp_replace(line_item_resource_id, '^arn:aws:s3:::', '') AS bucket_name
+        , CASE
+            WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
+            WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
+          END                                                    AS op_class
+        , SUM(line_item_unblended_cost)                         AS billed_cost
+    FROM cur.cost_and_usage_report
+    WHERE line_item_product_code = 'AmazonS3'
+      AND regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier[12]$')
+      AND bill_billing_period_start_date = DATE '2026-11-01'
+    GROUP BY 1, 2, 3,
+             CASE
+               WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
+               WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
+             END
+)
    , allocated AS (
     SELECT s.usage_date, s.resource_account, s.bucket_name, s.op_class
          , s.share * c.billed_cost AS allocated_cost
