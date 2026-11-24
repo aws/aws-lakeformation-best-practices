@@ -1,6 +1,6 @@
 # Cost Allocation for Lake Formation
 
-This section covers how to attribute S3 and KMS cost to the principal that actually caused it, when that access goes through AWS Lake Formation. We have provided sample Amazon Athena queries in [The Allocation Query](allocation-query.md), which join CloudTrail S3 and KMS events to Lake Formation's `GetDataAccess` events to produce a per-principal, per-bucket, per-operation-class count you can price against your own rate card.
+This section covers how to attribute S3 and KMS cost to the principal that actually caused it, when that access goes through AWS Lake Formation. We have provided sample Amazon Athena queries in [The Allocation Query](allocation-query.md), which join CloudTrail S3 and KMS events to Lake Formation's `GetDataAccess` events to produce a per-principal, per-bucket, per-operation-class count you can price against your own rate card. Note the asymmetry up front: the *attribution* goes down to the bucket, but AWS bills S3 requests per account rather than per bucket, so the *pricing* step in [Interpreting and Allocating Cost](interpreting-results.md) works at account grain.
 
 ## The problem this solves
 

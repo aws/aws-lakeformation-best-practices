@@ -311,31 +311,19 @@ You need your CUR queryable in Athena — either a legacy CUR Athena table (buil
 
 That's not a coincidence worth working around — it's by design. CUR 2.0's main schema change is collapsing sparse columns into key-value map columns (`product` for the long tail of `product_*` fields, `resource_tags` for cost-allocation tags), so that a report doesn't grow or shrink columns month to month. None of the nine columns above are casualties of that collapse: all nine are static, top-level columns in both CUR and CUR 2.0, with identical names and types. So the queries below run unmodified against either one — there's no separate CUR 2.0 query set to maintain.
 
-!!! note "Resource IDs are off by default, and they cost you size to turn on"
+!!! warning "You cannot price an individual bucket's requests through CUR, with or without resource IDs"
 
-    `line_item_resource_id` only populates if you've opted in — **Include resource IDs** when creating a legacy CUR, or the `INCLUDE_RESOURCES` table configuration for a CUR 2.0 Data Export. Either way, AWS's own documentation warns that turning it on "might increase the size of your Cost and Usage Report files significantly," because it breaks usage out to one line item per resource instead of one combined line item per usage type.
+    This is the hard ceiling on everything below, and it's worth understanding before you read the queries rather than after.
 
-    Without it, `line_item_resource_id` is empty on every row, and your CUR has no bucket-level breakdown at all — the best you can price against is account x usage type x day. That's a real ceiling: the allocation query's `bucket_name` dimension exists in `allocation`, but it has nothing to join against in CUR, so you cannot price an individual bucket. Each method below gives you the variant for both cases.
+    `line_item_resource_id` only populates at all if you've opted in — **Include resource IDs** when creating a legacy CUR, or the `INCLUDE_RESOURCES` table configuration for a CUR 2.0 Data Export. But turning it on does **not** give you bucket-level request cost. AWS's [CUR data dictionary](https://docs.aws.amazon.com/cur/latest/userguide/Lineitem-columns.html) says of `lineItem/ResourceId`:
 
-!!! danger "Confirm `line_item_resource_id` populates for S3 *request* line items before using any bucket-grain query below"
+    > This field is blank for usage types that aren't associated with an instantiated host, **such as data transfers and API requests**, and line item types such as discounts, credits, and taxes.
 
-    This is the single thing to check first, because every "with resource IDs enabled" query on this page depends on it and none of them will tell you if it's wrong.
+    S3 `Requests-Tier1` and `Requests-Tier2` are API-request usage types, so the column is blank on exactly the line items you would want to join on. The "Amazon Simple Storage Service → Amazon S3 bucket" entry in that page's resource-identifier table refers to provisioned resources — storage line items — not requests.
 
-    AWS's [CUR data dictionary](https://docs.aws.amazon.com/cur/latest/userguide/Lineitem-columns.html) says of `lineItem/ResourceId` that it "is blank for usage types that aren't associated with an instantiated host, **such as data transfers and API requests**." S3 `Requests-Tier1` and `Requests-Tier2` are API-request usage types. If that exclusion applies to them, `line_item_resource_id` is blank on exactly the line items these queries join on, the join matches nothing, and you get an **empty result rather than an error** — the worst possible failure shape for a billing query.
+    So the grain available for S3 request cost is **account x usage type x day**, and that is what every query below uses. The allocation query's `bucket_name` dimension still works on the CloudTrail side, and it's still worth having for attribution and for scoping — you just can't put a dollar figure on one bucket's requests.
 
-    Check before you build on it:
-
-    ```sql
-    SELECT line_item_usage_type, line_item_resource_id, COUNT(*) AS rows
-    FROM cur.cost_and_usage_report
-    WHERE line_item_product_code = 'AmazonS3'
-      AND regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier[12]$')
-      AND bill_billing_period_start_date = DATE '2026-11-01'
-    GROUP BY 1, 2 ORDER BY rows DESC LIMIT 20
-    ;
-    ```
-
-    If `line_item_resource_id` comes back blank, ignore the bucket-grain variants entirely and use the account-grain ("without resource IDs") variant of whichever method you pick, regardless of whether resource IDs are switched on.
+    If you genuinely need per-bucket request cost, the lead to follow is **S3 prefix-level cost allocation**, which is a separate S3 feature rather than a CUR option. The same data dictionary documents it: `line_item_operation = 'S3Prefix'` marks "a line item that allocates Amazon S3 bucket cost to a prefix," the usage type `S3PrefixRequests` carries the request cost, and on those rows `line_item_resource_id` is the prefix ARN (`arn:aws:s3:region:account-id:prefix/bucket-name/prefix-path`), with the bucket name on the unattributed line item. Two things to know before you plan around it: it requires configuring prefix-level allocation on the bucket, and `S3PrefixRequests` covers **Tier 1 and Tier 2 together**, so at that grain you cannot separate PUT-class from GET-class pricing — which is the distinction `op_class` is built on. This guide does not cover that path; nothing on this page has been written or tested against it.
 
 ### The `op_class` to CUR mapping
 
@@ -346,6 +334,7 @@ That's not a coincidence worth working around — it's by design. CUR 2.0's main
 | `S3_TIER1_PUT_COPY_POST_LIST` | `AmazonS3` | `Requests-Tier1` |
 | `S3_TIER2_GET_SELECT_OTHER` | `AmazonS3` | `Requests-Tier2` |
 | `S3_DELETE_FREE` | n/a | No request charge; excluded from both methods below |
+| `S3_RESTORE_UNPRICED` | `AmazonS3` | `Requests-Tier3` / `Tier5` / `Tier6`, by retrieval speed — not priced on this page; excluded from both methods below |
 | `KMS_DECRYPT` | `awskms` | `KMS-Requests` |
 
 !!! warning "Tier1 / Tier2 are request classes, not volume tiers"
@@ -354,7 +343,13 @@ That's not a coincidence worth working around — it's by design. CUR 2.0's main
 
 One more detail that keeps the arithmetic simple: on a request line item, `line_item_usage_amount` is the raw request **count**, not thousands of requests. So `unblended_cost / usage_amount` already gives you cost per request — the per-1,000 part of the rate card is baked into the unblended cost CUR already computed, and you never have to multiply or divide by 1,000 anywhere below.
 
-Both `line_item_usage_type` values above carry a Region prefix you have to match on with a suffix check, not an equality check — `Requests-Tier1` in US East (N. Virginia), `USW2-Requests-Tier1` in US West (Oregon), and so on, with no prefix at all being specific to US East (N. Virginia). S3 also has other request-class usage types that share the `Requests-Tier1`/`Requests-Tier2` tail — Intelligent-Tiering, Glacier, and S3 Tables all have their own `Requests-Tier1`/`Requests-Tier2` variants, priced differently from the standard one. The classification query below anchors on the full usage-type shape (`^([A-Z0-9]+-)?Requests-Tier[12]$`) specifically to exclude those — a looser `LIKE '%Requests-Tier1'` pulls in rows your `op_class` was never meant to price.
+Both `line_item_usage_type` values above carry a Region prefix you have to match on with a suffix check, not an equality check — `Requests-Tier1` in US East (N. Virginia), `USW2-Requests-Tier1` in US West (Oregon), and so on, with no prefix at all being specific to US East (N. Virginia).
+
+Other storage classes have their own separately priced request usage types, and the anchored pattern `^([A-Z0-9]+-)?Requests-Tier[12]$` is what keeps them out. Per the [S3 billing and usage reports reference](https://docs.aws.amazon.com/AmazonS3/latest/userguide/aws-usage-report-understand.html), those names carry the class code *before* the tier — `Requests-SIA-Tier1` (Standard-IA), `Requests-INT-Tier2` (Intelligent-Tiering), `Requests-GLACIER-Tier1`, `Requests-GIR-Tier2`, `Requests-ZIA-Tier1`, `Requests-XZ-Tier1` (Express One Zone), `Tables-Requests-Tier1` (S3 Tables) — so none of them can match the pattern, and neither can a region-prefixed form such as `USW2-Requests-SIA-Tier1`. A looser `LIKE '%Requests-Tier1'` would pull every one of them in at the wrong price. The same reference confirms what the standard types cover: `Requests-Tier1` is "PUT, COPY, or POST requests for S3 Standard, RRS, and tags, plus LIST requests for all buckets and objects," and `Requests-Tier2` is "GET and all other non-Tier1 requests."
+
+!!! note "Restore and lifecycle requests are priced outside Tier1 and Tier2 entirely"
+
+    The same reference lists `Requests-Tier3` (lifecycle transitions to Glacier classes, and standard Glacier Flexible restores), `Requests-Tier4` (lifecycle transitions to Glacier Instant Retrieval, Intelligent-Tiering, Standard-IA, One Zone-IA), `Requests-Tier5` (bulk restores), and `Requests-Tier6` (expedited restores) as their own usage types at their own rates. `RestoreObject` therefore does **not** belong in either class this page prices, which is why the allocation query routes it to its own unpriced `op_class` rather than counting it as a PUT. If restore volume matters to your chargeback, price it from these usage types separately.
 
 ### Method 1 — rate-based
 
@@ -374,50 +369,7 @@ Then multiply each `allocation` row's `ops` by that rate. The CUR line item that
 
 One exception to watch for: on a **Requester Pays** bucket the requester is billed rather than the bucket owner, so the CUR line item lands in the caller's account and this join key inverts. If you use Requester Pays, handle those buckets separately.
 
-**With resource IDs enabled**, join at bucket grain:
-
-```sql
-WITH cur_ops AS (
-    SELECT
-          date(line_item_usage_start_date)                      AS usage_date
-        , line_item_usage_account_id                            AS usage_account
-        -- Normalise to a bare bucket name: CUR may carry either the bucket
-        -- name or its ARN here, and `allocation.bucket_name` is always bare.
-        , regexp_replace(line_item_resource_id, '^arn:aws:s3:::', '') AS bucket_name
-        , CASE
-            WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
-            WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
-          END                                                    AS op_class
-        , SUM(line_item_usage_amount)                           AS billed_requests
-        , SUM(line_item_unblended_cost)                         AS billed_cost
-    FROM cur.cost_and_usage_report
-    WHERE line_item_product_code = 'AmazonS3'
-      AND regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier[12]$')
-      AND bill_billing_period_start_date = DATE '2026-11-01'
-    GROUP BY 1, 2, 3,
-             CASE
-               WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
-               WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
-             END
-)
-SELECT
-      a.usage_date
-    , a.principal
-    , a.bucket_name
-    , a.op_class
-    , a.ops
-    , a.ops * (c.billed_cost / NULLIF(c.billed_requests, 0)) AS allocated_cost
-FROM allocation a
-JOIN cur_ops c
-  ON  c.usage_account = a.resource_account
-  AND c.bucket_name    = a.bucket_name
-  AND c.op_class        = a.op_class
-  AND c.usage_date       = a.usage_date
-WHERE a.op_class IN ('S3_TIER1_PUT_COPY_POST_LIST','S3_TIER2_GET_SELECT_OTHER')
-;
-```
-
-**Without resource IDs** — the degraded case — drop `bucket_name` from both sides. You still price per principal, since `principal` comes from the CloudTrail join, not from CUR; you just can't break a principal's cost out by bucket:
+The unit cost is derived at account x `op_class` x day, then applied to each principal's `ops`. You still get a per-principal dollar figure — `principal` comes from the CloudTrail join, not from CUR — you just can't break that figure out by bucket, for the reason given in the warning above:
 
 ```sql
 WITH cur_ops_acct AS (
@@ -467,6 +419,7 @@ It will **not** reconcile penny-for-penny with your invoice, for reasons that ha
 - Requests against buckets whose data events aren't in your CloudTrail trail never make it into `allocation` at all, but they're still on the CUR total.
 - The S3 and KMS free tiers reduce `billed_cost` without reducing `ops` — a request that costs nothing still counts as a request.
 - `S3_DELETE_FREE` operations carry no request charge and are excluded from both methods, by design — they're real CloudTrail events with no corresponding CUR line.
+- `S3_RESTORE_UNPRICED` operations are excluded too, but for the opposite reason: they *do* carry a charge, on `Requests-Tier3`/`Tier5`/`Tier6` line items this page never reads. If you restore from Glacier classes, that cost is real, attributed to a principal in `allocation`, and missing from every dollar figure here.
 - `line_item_unblended_cost` is one of several cost bases CUR offers. If your organization reports on blended cost, or on amortized cost under Savings Plans or Reserved pricing, the unit cost in `unit_cost` won't match the number finance is looking at unless you swap in that column instead.
 - A usage-type prefix you mismap to the wrong Region silently drops rows rather than erroring — the prefix is a short code (`USE1-`, `USW2-`), not the Region name, and getting that translation wrong loses data without telling you it happened.
 
@@ -475,56 +428,12 @@ It will **not** reconcile penny-for-penny with your invoice, for reasons that ha
 Take the actual billed amount from CUR for a usage date and `op_class`, and split it across the principals who generated it, in proportion to each principal's share of `ops`:
 
 ```sql
-ops * 1.0 / SUM(ops) OVER (PARTITION BY usage_date, op_class /* , bucket_name, resource_account */) AS share
+ops * 1.0 / SUM(ops) OVER (PARTITION BY usage_date, op_class /* , resource_account */) AS share
 ```
 
-**With resource IDs enabled**, bucket is part of the partition and the join key:
+The shares are computed at account x `op_class` x day, matching the only grain CUR offers for requests. One consequence deserves stating plainly, because it is the sharpest edge on this page: with no per-bucket boundary, cost from buckets whose data events aren't logged is **not** isolated as an unreconciled row. It gets spread across whichever principals *are* visible for that account, date, and `op_class`, inflating every one of their bills, and nothing in the output distinguishes that from real usage. Method 1 has the same exposure, but it shows up there as a total that doesn't match the invoice, which is at least visible. Here it hides inside shares that always sum to a tidy 100%.
 
-```sql
-WITH shares AS (
-    SELECT
-          usage_date, resource_account, bucket_name, op_class, principal, ops
-        , ops * 1.0 / SUM(ops) OVER (
-              PARTITION BY usage_date, resource_account, bucket_name, op_class
-          ) AS share
-    FROM allocation
-    WHERE op_class IN ('S3_TIER1_PUT_COPY_POST_LIST','S3_TIER2_GET_SELECT_OTHER')
-)
-, cur_ops AS (
-    SELECT
-          date(line_item_usage_start_date)                      AS usage_date
-        , line_item_usage_account_id                            AS usage_account
-        -- Normalise to a bare bucket name: CUR may carry either the bucket
-        -- name or its ARN here, and `allocation.bucket_name` is always bare.
-        , regexp_replace(line_item_resource_id, '^arn:aws:s3:::', '') AS bucket_name
-        , CASE
-            WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
-            WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
-          END                                                    AS op_class
-        , SUM(line_item_unblended_cost)                         AS billed_cost
-    FROM cur.cost_and_usage_report
-    WHERE line_item_product_code = 'AmazonS3'
-      AND regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier[12]$')
-      AND bill_billing_period_start_date = DATE '2026-11-01'
-    GROUP BY 1, 2, 3,
-             CASE
-               WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
-               WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
-             END
-)
-SELECT
-      s.usage_date, s.principal, s.bucket_name, s.op_class
-    , s.share * c.billed_cost AS allocated_cost
-FROM shares s
-JOIN cur_ops c
-  ON  c.usage_account = s.resource_account
-  AND c.bucket_name    = s.bucket_name
-  AND c.op_class        = s.op_class
-  AND c.usage_date       = s.usage_date
-;
-```
-
-**Without resource IDs**, drop bucket from the partition and the join, same as in Method 1. Note what that does to the previous caveat: at account grain there is no per-bucket boundary left, so cost from buckets whose data events aren't logged is no longer isolated as an unreconciled row — it gets silently spread across whichever principals *are* visible for that account, date, and `op_class`, inflating every one of their bills. The account-grain variant cannot distinguish that from real usage, which is the strongest argument for getting bucket grain working if you can:
+The practical defence is to make sure every bucket in the accounts you allocate has S3 data events enabled, and to re-check that whenever a new bucket appears:
 
 ```sql
 WITH shares AS (
@@ -567,31 +476,25 @@ JOIN cur_ops_acct c
 ;
 ```
 
-This method's selling point is that for every bucket it can see, it reconciles to the invoice by construction — the shares for a given `usage_date x op_class x bucket_name` always sum to 1.
+This method's selling point is that it reconciles to the invoice by construction — the shares for a given `usage_date x op_class x resource_account` always sum to 1, so the billed cost is redistributed in full.
 
-!!! warning "\"Reconciles by construction\" only covers buckets that reached `allocation`"
-
-    The construction argument is about arithmetic within a bucket, and it holds. It says nothing about buckets that never made it into `allocation` in the first place — a bucket whose S3 data events aren't in your trail is billed on the CUR total but has no rows to distribute across, so its cost is reconciled nowhere. Method 1's caveat list names this; it applies identically here, and Method 2's relative shares make it easier to miss, because every bucket that *is* visible still sums to a tidy 100%.
-
-    The check below is what surfaces it: such a bucket appears with `reallocated_cost = 0` and `diff` equal to its full billed cost. Those rows are the point of running it — not noise to filter out.
-
-Don't take the reconciliation on faith; check it. Running against the resource-IDs-enabled variant above, this should return **zero rows**:
+Don't take that on faith; check it. This should return **zero rows**:
 
 ```sql
 WITH shares AS (
-    SELECT
-          usage_date, resource_account, bucket_name, op_class, principal, ops
-        , ops * 1.0 / SUM(ops) OVER (
-              PARTITION BY usage_date, resource_account, bucket_name, op_class
-          ) AS share
+    SELECT usage_date, resource_account, op_class, principal, SUM(ops) AS ops
     FROM allocation
     WHERE op_class IN ('S3_TIER1_PUT_COPY_POST_LIST','S3_TIER2_GET_SELECT_OTHER')
+    GROUP BY 1, 2, 3, 4
 )
-, cur_ops AS (
+, shares_norm AS (
+    SELECT *, ops * 1.0 / SUM(ops) OVER (PARTITION BY usage_date, resource_account, op_class) AS share
+    FROM shares
+)
+, cur_ops_acct AS (
     SELECT
           date(line_item_usage_start_date)                      AS usage_date
         , line_item_usage_account_id                            AS usage_account
-        , regexp_replace(line_item_resource_id, '^arn:aws:s3:::', '') AS bucket_name
         , CASE
             WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
             WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
@@ -601,50 +504,55 @@ WITH shares AS (
     WHERE line_item_product_code = 'AmazonS3'
       AND regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier[12]$')
       AND bill_billing_period_start_date = DATE '2026-11-01'
-    GROUP BY 1, 2, 3,
+    GROUP BY 1, 2,
              CASE
                WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier1$') THEN 'S3_TIER1_PUT_COPY_POST_LIST'
                WHEN regexp_like(line_item_usage_type, '^([A-Z0-9]+-)?Requests-Tier2$') THEN 'S3_TIER2_GET_SELECT_OTHER'
              END
 )
-   , allocated AS (
-    SELECT s.usage_date, s.resource_account, s.bucket_name, s.op_class
+, allocated AS (
+    SELECT s.usage_date, s.resource_account, s.op_class
          , s.share * c.billed_cost AS allocated_cost
-    FROM shares s
-    JOIN cur_ops c
+    FROM shares_norm s
+    JOIN cur_ops_acct c
       ON  c.usage_account = s.resource_account
-      AND c.bucket_name    = s.bucket_name
       AND c.op_class        = s.op_class
       AND c.usage_date       = s.usage_date
 )
-SELECT c.usage_date, c.usage_account, c.bucket_name, c.op_class
+SELECT c.usage_date, c.usage_account, c.op_class
      , c.billed_cost
-     -- COALESCE matters: a bucket with billed cost and NO allocation rows is
-     -- the most important case to catch, and SUM() over no rows is NULL.
+     -- COALESCE matters: an account x op_class x day with billed cost and NO
+     -- allocation rows is the most important case to catch, and SUM() over no
+     -- rows is NULL. This is what an entirely unlogged account looks like.
      , COALESCE(SUM(a.allocated_cost), 0)                     AS reallocated_cost
      , c.billed_cost - COALESCE(SUM(a.allocated_cost), 0)     AS diff
-FROM cur_ops c
+FROM cur_ops_acct c
 LEFT JOIN allocated a
        ON  a.usage_date       = c.usage_date
       AND a.resource_account = c.usage_account
-      AND a.bucket_name       = c.bucket_name
       AND a.op_class           = c.op_class
-GROUP BY 1, 2, 3, 4, 5
+GROUP BY 1, 2, 3, 4
 HAVING ABS(c.billed_cost - COALESCE(SUM(a.allocated_cost), 0)) > 0.01
 ;
 ```
+
+!!! warning "This check cannot see an unlogged *bucket* — only an unlogged account"
+
+    At account grain, a bucket with no S3 data events contributes its cost to the same account x `op_class` x day row as every logged bucket, so it is redistributed silently and the check still returns zero rows. The check only fires when an entire account x `op_class` x day has no allocation rows at all.
+
+    That is a real limit, not a conservative caveat: it means a clean run of this check is **not** evidence that every bucket's cost reached the right principal. The `0.01` tolerance has the same character — anything smaller slips under it. Treat the check as proof the arithmetic redistributed what it saw, and the S3 data-event coverage of your buckets as a separate thing you have to verify yourself.
 
 The trade-off is that it reconciles exactly only because it's relative: a principal's dollar figure moves when other principals' volume moves, even if that principal's own usage didn't change at all. The same workload bills differently next month purely because someone else's traffic shifted — which is exactly the number a stakeholder will come back and dispute.
 
 ### The apportionment grain trap
 
-This applies to both methods, and it's the most common way to get either one quietly wrong. The join key (Method 1) and the `PARTITION BY` (Method 2) must include **every** dimension CUR prices separately: usage date, `op_class`, Region (held fixed on this page — see the assumption above), and the payer account, plus bucket whenever resource IDs are enabled. Drop any one of them and you're apportioning cost across a mix of rows that aren't actually priced the same — the clearest failure mode being Tier1 pricing getting smeared across Tier2 volume, or vice versa, because `op_class` got left out of a `PARTITION BY` somewhere upstream.
+This applies to both methods, and it's the most common way to get either one quietly wrong. The join key (Method 1) and the `PARTITION BY` (Method 2) must include **every** dimension CUR prices separately: usage date, `op_class`, Region (held fixed on this page — see the assumption above), and the payer account. Bucket is *not* on that list, because CUR doesn't price requests per bucket; that's a ceiling rather than an omission. Drop any one of the dimensions that are on it and you're apportioning cost across a mix of rows that aren't actually priced the same — the clearest failure mode being Tier1 pricing getting smeared across Tier2 volume, or vice versa, because `op_class` got left out of a `PARTITION BY` somewhere upstream.
 
 ### KMS cannot be joined to a bucket through CUR
 
 !!! warning "KMS apportions at key grain, not bucket grain"
 
-    For a KMS line item, `line_item_resource_id` is the **KMS key ARN** — never the bucket. There is no CUR column that tells you which bucket a KMS `Decrypt` call was billed against. So KMS cost from CUR only apportions at key x day grain, against the allocation query's `KMS_DECRYPT` counts for that key:
+    There is no CUR column that tells you which bucket a KMS `Decrypt` call was billed against. Where `line_item_resource_id` is populated on a KMS line item it is the **key ARN**, never the bucket, so the best this can do is key x day grain, against the allocation query's `KMS_DECRYPT` counts for that key:
 
     ```sql
     WITH kms_cur AS (
@@ -670,6 +578,12 @@ This applies to both methods, and it's the most common way to get either one qui
     ```
 
     Getting from there to a per-bucket KMS figure means mapping each key ARN to the bucket(s) it encrypts yourself, from each bucket's default encryption settings — CUR has nothing to offer for that step. And if one key is shared across multiple buckets, that mapping is itself an apportionment, not a measurement: you're guessing how to split a key's cost across the buckets it serves, the same way Method 2 guesses how to split a bucket's cost across its readers. Don't assume the S3 join above generalizes to KMS; it doesn't.
+
+!!! danger "Verify `line_item_resource_id` on your own `KMS-Requests` rows before relying on key grain"
+
+    The query above groups by `line_item_resource_id`, so it inherits the problem that removed bucket grain from the S3 methods. `KMS-Requests` is an API-request usage type, and the [CUR data dictionary](https://docs.aws.amazon.com/cur/latest/userguide/Lineitem-columns.html) states the column "is blank for usage types that aren't associated with an instantiated host, such as data transfers and **API requests**." That wording points the same way for KMS as it does for S3, and AWS's resource-identifier table doesn't list KMS either way, so this guide cannot tell you which it is.
+
+    If the column is blank on your `KMS-Requests` rows, this query collapses to one row per account and day with a `NULL` key, and KMS apportions at **account** grain only — same as the S3 methods. Check it the same way, with a `SELECT line_item_usage_type, line_item_resource_id, COUNT(*)` against your own CUR, before you build key-level KMS chargeback on it.
 
 ### Deciding how to handle the unattributed share
 

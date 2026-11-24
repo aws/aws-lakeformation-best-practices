@@ -80,7 +80,7 @@ WITH lf_sessions AS (
                                'ListObjects','ListObjectsV2','ListObjectVersions',
                                'ListMultipartUploads','ListParts',
                                'PutObjectAcl','PutObjectTagging',
-                               'PutObjectLegalHold','PutObjectRetention','RestoreObject')
+                               'PutObjectLegalHold','PutObjectRetention')
                  THEN 'S3_TIER1_PUT_COPY_POST_LIST'
             -- Tier 2: GET, SELECT, HEAD and all other requests
             WHEN eventname IN ('GetObject','HeadObject','HeadBucket','SelectObjectContent',
@@ -92,6 +92,11 @@ WITH lf_sessions AS (
             WHEN eventname IN ('DeleteObject','DeleteObjects','DeleteObjectTagging',
                                'AbortMultipartUpload')
                  THEN 'S3_DELETE_FREE'
+            -- Restores are billed as Requests-Tier3/Tier5/Tier6 depending on
+            -- retrieval speed, NOT as Tier1. Kept in a class of its own so a
+            -- restore can never be priced as a PUT; this page prices neither.
+            WHEN eventname = 'RestoreObject'
+                 THEN 'S3_RESTORE_UNPRICED'
             ELSE 'S3_UNCLASSIFIED'
           END                                                 AS op_class
     FROM cloudtrail.cloudtrail_s3_data_events
@@ -248,7 +253,7 @@ ORDER BY ops DESC
 | 10 | `requester_service` | `varchar` | The engine that drove the access, taken from `additionalEventData.requesterService` — `n/a` when the access wasn't Lake Formation–vended. Not populated for every engine; see the [`GetDataAccess` field reference](../auditing/lake-formation-cloudtrail.md) for the values and the cases where it is `UNKNOWN`. |
 | 11 | `is_mdv` | `boolean` | Whether this row is Multi-Dialect View traffic. Tagged, never dropped. |
 | 12 | `ops` | `bigint` | The billable count for this row, deduplicated by `eventid`. |
-| 13 | `error_ops` | `bigint` | Of those `ops`, how many carried an error code. Already included in `ops`. This counts calls that **errored**, not calls that went **unbilled** — S3 bills most 4XX request errors at the same per-request rate as a success, and CloudTrail's `errorcode` can't distinguish a billed error from an unbilled one. Subtract it only if your own chargeback policy excludes failed calls, and don't expect the result to reconcile to AWS's billing treatment. |
+| 13 | `error_ops` | `bigint` | Of those `ops`, how many carried an error code. Already included in `ops`. This counts calls that **errored**, not calls that went **unbilled**: per the [S3 billing reference](https://docs.aws.amazon.com/AmazonS3/latest/userguide/aws-usage-report-understand.html), "bucket owners are billed for requests with HTTP `200 OK` successful responses and HTTP `4XX` client error responses" and are not billed for `5XX`. CloudTrail's `errorcode` doesn't distinguish the two, so subtract this only if your own chargeback policy excludes failed calls, and don't expect the result to reconcile to AWS's billing treatment. |
 | 14 | `distinct_sessions` | `bigint` | Distinct vended sessions within this row's grain, counted by session name and falling back to the access key ID where there is no session name. A useful per-row sanity check on Lake Formation–vended rows: it should track the number of queries or jobs actually run. Not summable across rows — see the note above the table. `0` only where neither is present, such as service principals. |
 | 15 | `sample_vending_identity_arn` | `varchar` | For a re-attributed row, one example of the Lake Formation role the call was actually made by. An audit trail, not an aggregate. |
 
@@ -266,10 +271,11 @@ ORDER BY ops DESC
 | `S3_TIER1_PUT_COPY_POST_LIST` | PUT, COPY, POST, LIST, multipart operations, and ACL/tagging writes. |
 | `S3_TIER2_GET_SELECT_OTHER` | GET, SELECT, HEAD, and other read-shaped requests. |
 | `S3_DELETE_FREE` | DELETE and multipart abort. No per-request charge. |
+| `S3_RESTORE_UNPRICED` | `RestoreObject`. Billed as `Requests-Tier3`, `Tier5`, or `Tier6` depending on retrieval speed — a different rate from Tier 1, and one this guide does not price. Counted and kept visible rather than folded into a class it doesn't belong to. |
 | `KMS_DECRYPT` | KMS `Decrypt` calls backing SSE-KMS reads. |
 | `S3_UNCLASSIFIED` | An S3 API this query doesn't yet map to a priced class. |
 
-`op_class` is **exhaustive**: every S3 and KMS event the query processes lands in exactly one of these five classes, and each class maps to a single price. That makes `SUM(ops) GROUP BY op_class` a complete, non-overlapping basis for an invoice — nothing is missing from that total, and nothing in it is counted twice.
+`op_class` is **exhaustive**: every S3 and KMS event the query processes lands in exactly one of these six classes, and each priced class maps to a single rate. That makes `SUM(ops) GROUP BY op_class` a complete, non-overlapping basis for an invoice — nothing is missing from that total, and nothing in it is counted twice.
 
 `S3_UNCLASSIFIED` exists on purpose, and it's worth understanding why rather than treating it as an afterthought. Without it, an S3 API the `CASE` expression doesn't recognize would fall into whichever branch the `ELSE` happened to land on and get priced as something it isn't — a new *write* API silently priced as a cheap read, for instance. Routing unrecognized APIs to their own unpriced class instead converts that silent mispricing into a visible check: `S3_UNCLASSIFIED` should always be zero. If it isn't, a health check on [Interpreting and Allocating Cost](interpreting-results.md) tells you which API went unmapped, so you can add it to the right branch of the `CASE` expression.
 
