@@ -49,6 +49,10 @@ nav:
     - 'Lake Formation CloudTrail Events': 'auditing/lake-formation-cloudtrail.md'
     - 'S3 Audit Events': 'auditing/s3-audit-events.md'
     - 'Querying Audit Data': 'auditing/querying-audit-data.md'
+  - 'Cost Allocation':
+    - 'Overview': 'cost-allocation/overview.md'
+    - 'Allocation Query': 'cost-allocation/allocation-query.md'
+    - 'Interpreting and Allocating Cost': 'cost-allocation/interpreting-results.md'
 markdown_extensions:
   - toc:
       permalink: true
